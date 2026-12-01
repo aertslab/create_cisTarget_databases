@@ -307,7 +307,7 @@ def main():
         sys.exit(1)
 
     # Set random seed to provided input value or a random integer.
-    seed = args.seed if args.seed else random.randint(0, 2**64)
+    seed = args.seed if args.seed is not None else random.randint(0, 2**64 - 1)
 
     if args.original_species_fasta_filename:
         # When creating cisTarget databases for a species with lifted over regions, check if the regions/genes in the

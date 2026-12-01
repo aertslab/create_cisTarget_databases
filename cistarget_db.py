@@ -1,4 +1,6 @@
+import hashlib
 import re
+import secrets
 from enum import Enum, unique
 from typing import List, Optional, Set, Tuple, Type, Union
 
@@ -538,6 +540,69 @@ class DatabaseTypes(Enum):
                 return np.int32
 
         assert False, f'"get_dtype" is not handled for {self}'
+
+
+def _check_rankings_seed(seed: int) -> None:
+    if not 0 <= seed < 2**64:
+        raise ValueError(
+            f"The seed should be an integer from 0 to 2**64 - 1, not {seed}."
+        )
+
+
+def get_rankings_dtype(nbr_regions_or_genes: int) -> Type[Union[np.int16, np.int32]]:
+    return DatabaseTypes.RANKINGS_DB_MOTIFS_VS_REGIONS.get_dtype(nbr_regions_or_genes)
+
+
+def motif_or_track_seed(motif_or_track_id: str, seed: int) -> int:
+    """
+    Seed of the random number generator for breaking the ties in the ranking of one motif or track.
+
+    The 64-bit BLAKE2b digest (``digest_size=8``) of the UTF-8 encoded motif or track ID, ``seed`` (8 bytes,
+    little-endian) and the UTF-8 encoded motif or track ID again, as a little-endian unsigned integer. It only depends
+    on ``seed`` (0 to 2**64 - 1) and ``motif_or_track_id``: not on the position of the motif or track in a database,
+    or on the Python process.
+    """
+    _check_rankings_seed(seed)
+    motif_or_track_id_bytes = motif_or_track_id.encode("utf-8")
+    digest = hashlib.blake2b(
+        motif_or_track_id_bytes + seed.to_bytes(8, "little") + motif_or_track_id_bytes,
+        digest_size=8,
+    ).digest()
+    return int.from_bytes(digest, "little")
+
+
+def motif_or_track_rng(motif_or_track_id: str, seed: int) -> np.random.Generator:
+    """
+    Random number generator for breaking the ties in the ranking of one motif or track
+    (see :func:`motif_or_track_seed`).
+    """
+    return np.random.default_rng(motif_or_track_seed(motif_or_track_id, seed))
+
+
+def rank_motif_or_track_scores(
+    scores: np.ndarray, motif_or_track_id: str, seed: int
+) -> np.ndarray:
+    """
+    Rank regions or genes by the scores of one motif or track (highest score: rank 0), with deterministic
+    tie-breaking.
+
+    Tied regions or genes are ranked in the order of a random permutation of the regions or genes drawn from
+    :func:`motif_or_track_rng`, so the ranking only depends on the scores, ``seed`` and ``motif_or_track_id``: the
+    same motif or track gets the same ranking in every database (whatever its position) on every machine.
+    """
+    nbr_regions_or_genes = len(scores)
+    permutation = motif_or_track_rng(motif_or_track_id, seed).permutation(
+        nbr_regions_or_genes
+    )
+    ranking = np.empty(
+        nbr_regions_or_genes, dtype=get_rankings_dtype(nbr_regions_or_genes)
+    )
+    # Sort the scores in permutation order: with a stable sort, tied scores keep that order (numpy's default,
+    # unstable, sort breaks ties differently depending on the CPU, e.g. AVX2 or not).
+    ranking[permutation[(-scores)[permutation].argsort(kind="stable")]] = np.arange(
+        nbr_regions_or_genes, dtype=ranking.dtype
+    )
+    return ranking
 
 
 class CisTargetDatabase:
@@ -1535,18 +1600,18 @@ class CisTargetDatabase:
                 ] = df_scores_for_motif_or_track[score_name]
 
     def convert_scores_db_to_rankings_db(
-        self, seed: Optional[int] = None, deterministic_per_motif_or_track: bool = False
+        self, seed: Optional[int] = None
     ) -> "CisTargetDatabase":
         """
         Convert cisTarget scores database to cisTarget rankings database.
 
+        Ties are broken per motif or track with a random number generator seeded from ``seed`` and the motif or track
+        ID (see :func:`rank_motif_or_track_scores`), so a motif or track gets the same ranking in each cisTarget
+        rankings database created with the same seed from the same scores, whatever its position in the database.
+
         :param seed:
-            Set seed for random number generator if generating the same cisTarget rankings database from the same
-            cisTarget scores database is required.
-            If set to None, unpredictable entropy will be pulled from the OS.
-        :param deterministic_per_motif_or_track:
-            Generate deterministic rankings per motif or track, between different cisTarget databases where the other
-            database contains the motif or track at a different position. Requires that a seed is set.
+            Seed (0 to 2**64 - 1) for the random number generators used for breaking ties.
+            If set to None, a random seed is used.
         :return: cisTarget rankings database
         """
 
@@ -1554,78 +1619,9 @@ class CisTargetDatabase:
             self.db_type.is_scores_db
         ), "cisTarget database must be a cisTarget scores database."
 
-        assert deterministic_per_motif_or_track is False or (
-            deterministic_per_motif_or_track is True and isinstance(seed, int)
-        ), (
-            "A seed needs to be set to be able to use deterministic per motif or track rankings between cisTarget "
-            "databases."
-        )
-
-        # Initialize random number generator, so same cisTarget rankings database can be generated if the same seed is
-        # set.
-        rng = np.random.default_rng(seed=seed)
-
-        def rank_scores_and_assign_random_ranking_in_range_for_ties(
-            scores_with_ties_for_motif_or_track_numpy: np.ndarray,
-        ) -> np.ndarray:
-            # Create random permutation so tied scores will have a different ranking each time.
-            random_permutations_to_break_ties_numpy = rng.permutation(
-                scores_with_ties_for_motif_or_track_numpy.shape[0]
-            )
-
-            # Preallocate numpy array to store rankings with broken ties for the current motif or track.
-            ranking_with_broken_ties_for_motif_or_track_numpy = np.empty(
-                scores_with_ties_for_motif_or_track_numpy.shape[0],
-                dtype=rankings_db_dtype,
-            )
-
-            # Rank scores for each region/gene for the current motif/track and break ties:
-            #   - Get scores for each region/gene for a certain motif/track and multiply by -1 (scores >= 0) so sorting
-            #     later will result in ranking the highest score first (descending):
-            #
-            #       (-scores_with_ties_for_motif_or_track_numpy)
-            #
-            #   - Access the negated scores in a random order:
-            #
-            #       (-scores_with_ties_for_motif_or_track_numpy)[random_permutations_to_break_ties_numpy]
-            #
-            #     so when sorting it, scores for regions/genes at the start of the array do not get artificially better
-            #     rankings than regions/genes more at the bottom of the array (as argsort works on a first come, first
-            #     served basis).
-            #
-            #   - Sort the negated scores (accessed in a random order) and return an array with indices that would sort
-            #     those scores from high to low (first position in the returned array contains the index to the value in
-            #     scores_with_ties_for_motif_or_track_numpy with the highest score):
-            #
-            #       (-scores_with_ties_for_motif_or_track_numpy)[random_permutations_to_break_ties_numpy].argsort()
-            #
-            #   - Undo the random order access of the array created in the previous step, so the indices that would sort
-            #     scores_with_ties_for_motif_or_track_numpy from high scores to low scores correspond again with the
-            #     input array:
-            #
-            #       random_permutations_to_break_ties_numpy[
-            #           (-scores_with_ties_for_motif_or_track_numpy)[random_permutations_to_break_ties_numpy].argsort()
-            #       ]
-            #
-            #   - Finally, assign rankings to ranking_with_broken_ties_for_motif_or_track_numpy by assigning:
-            #
-            #       np.arange(scores_with_ties_for_motif_or_track_numpy.shape[0], dtype=rankings_db_dtype
-            #
-            #     to the index positions (of ranking_with_broken_ties_for_motif_or_track_numpy) calculated in the
-            #     previous step
-            #
-            #       random_permutations_to_break_ties_numpy[
-            #           (-scores_with_ties_for_motif_or_track_numpy)[random_permutations_to_break_ties_numpy].argsort()
-            #       ]
-            ranking_with_broken_ties_for_motif_or_track_numpy[
-                random_permutations_to_break_ties_numpy[
-                    (-scores_with_ties_for_motif_or_track_numpy)[
-                        random_permutations_to_break_ties_numpy
-                    ].argsort()
-                ]
-            ] = np.arange(scores_with_ties_for_motif_or_track_numpy.shape[0], dtype=rankings_db_dtype)
-
-            return ranking_with_broken_ties_for_motif_or_track_numpy
+        if seed is None:
+            seed = secrets.randbits(64)
+        _check_rankings_seed(seed)
 
         # Create zeroed cisTarget rankings database.
         rankings_db = CisTargetDatabase.create_db(
@@ -1638,40 +1634,20 @@ class CisTargetDatabase:
             motif_or_track_ids=self.motif_or_track_ids,
         )
 
-        # Get dtype of cisTarget rankings database as this is used to return a numpy array of the correct type in
-        # rank_scores_and_assign_random_ranking_in_range_for_ties function.
-        rankings_db_dtype = rankings_db.dtype
-
         # Rank all scores per motif/track and assign a random ranking in range for regions/genes with the same score.
         if self.db_type.has_regions_or_genes_column_kind:
             for row_idx in range(self.nbr_rows):
-                if deterministic_per_motif_or_track:
-                    # Initialize random number generator, so same ranking is generated for a specific motif or track,
-                    # if the scores are the same, but the other cisTarget database contains the motif or track at a
-                    # different position in the cisTarget database.
-                    rng = np.random.default_rng(
-                        seed=seed + hash(self.motif_or_track_ids[row_idx])
-                    )
-
-                rankings_db.df.iloc[
-                    row_idx, :
-                ] = rank_scores_and_assign_random_ranking_in_range_for_ties(
-                    self.df.iloc[row_idx, :].to_numpy()
+                rankings_db.df.iloc[row_idx, :] = rank_motif_or_track_scores(
+                    self.df.iloc[row_idx, :].to_numpy(),
+                    self.motif_or_track_ids[row_idx],
+                    seed,
                 )
         elif self.db_type.has_motifs_or_tracks_column_kind:
             for column_idx in range(self.nbr_columns):
-                if deterministic_per_motif_or_track:
-                    # Initialize random number generator, so same ranking is generated for a specific motif or track,
-                    # if the scores are the same, but the other cisTarget database contains the motif or track at a
-                    # different position in the cisTarget database.
-                    rng = np.random.default_rng(
-                        seed=seed + hash(self.motif_or_track_ids[column_idx])
-                    )
-
-                rankings_db.df.iloc[
-                    :, column_idx
-                ] = rank_scores_and_assign_random_ranking_in_range_for_ties(
-                    self.df.iloc[:, column_idx].to_numpy()
+                rankings_db.df.iloc[:, column_idx] = rank_motif_or_track_scores(
+                    self.df.iloc[:, column_idx].to_numpy(),
+                    self.motif_or_track_ids[column_idx],
+                    seed,
                 )
 
         return rankings_db

@@ -121,7 +121,7 @@ def main():
     )
 
     # Set random seed to provided input value or a random integer.
-    seed = args.seed if args.seed else random.randint(0, 2**64)
+    seed = args.seed if args.seed is not None else random.randint(0, 2**64 - 1)
 
     # Create cisTarget rankings database (motifs or tracks vs regions or genes) from cisTarget scores database filename
     # (motifs or tracks vs regions or genes).

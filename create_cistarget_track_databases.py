@@ -211,7 +211,7 @@ def main():
         sys.exit(1)
 
     # Set random seed to provided input value or a random integer.
-    seed = args.seed if args.seed else random.randint(0, 2**64)
+    seed = args.seed if args.seed is not None else random.randint(0, 2**64 - 1)
 
     # Get all region or gene IDs from the FASTA sequence names as a RegionOrGeneIDs object.
     region_or_gene_ids = RegionOrGeneIDs.get_region_or_gene_ids_from_bed(
